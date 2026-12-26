@@ -97,25 +97,21 @@ def _normalize_rank(text: str) -> str:
 
 
 def _extract_umaban_text(row) -> str:
-    """行から馬番文字列を抽出する（枠番との混同を避ける）。"""
+    """行から馬番文字列を抽出する（枠番・着順セルとの混同を避ける）。"""
     umaban_el = row.select_one(
-        "td.Num, td[class*='Umaban'], td.Umaban, td.Umaban_Num"
+        "td[class*='Umaban'], td.Umaban, td.Umaban_Num, td.Horse_Num"
     )
     if umaban_el:
         txt = umaban_el.get_text(strip=True)
         if txt.isdigit():
             return str(int(txt))
 
-    # 念のため Horse_Info 前の数字セルを探す
     for td in row.find_all("td"):
         cls = " ".join(td.get("class") or [])
-        if "Waku" in cls or "Result_Num" in cls:
+        if any(k in cls for k in ("Waku", "Result_Num", "Rank", "Time", "Odds", "Popular")):
             continue
         txt = td.get_text(strip=True)
         if txt.isdigit() and 1 <= int(txt) <= 18:
-            # td.Num が枠番か馬番か判別しづらい場合はスキップ
-            if "Num" in cls and "Umaban" not in cls:
-                continue
             return str(int(txt))
     return ""
 
@@ -139,9 +135,8 @@ def _fetch_ranks_by_race_id(race_id: str) -> tuple[dict[str, str], dict[str, str
         return ranks_by_umaban, ranks_by_horse
 
     soup = BeautifulSoup(html, "html.parser")
-    rows = soup.select("table.RaceTable01 tr.HorseList, table.race_table_01 tr.HorseList")
-    if not rows:
-        rows = soup.select("tr.HorseList")
+    table = soup.select_one("table.RaceTable01, table.race_table_01")
+    rows = table.select("tr.HorseList") if table else soup.select("tr.HorseList")
 
     for row in rows:
         horse_el = row.select_one("td.Horse_Info a, span.HorseName a, a[href*='/horse/']")
@@ -149,20 +144,18 @@ def _fetch_ranks_by_race_id(race_id: str) -> tuple[dict[str, str], dict[str, str
             continue
         horse_name = horse_el.get_text(strip=True)
 
-        # 指定構造: <td class="Result_Num"><div class="Rank">1</div></td>
         rank_el = row.select_one("td.Result_Num div.Rank")
         if rank_el is None:
             rank_el = row.select_one("td.Result_Num div, td.Result_Num, div.Rank")
-        rank_text = rank_el.get_text(strip=True) if rank_el else ""
-        rank = _normalize_rank(rank_text)
+        rank = _normalize_rank(rank_el.get_text(strip=True) if rank_el else "")
 
         umaban = _extract_umaban_text(row)
 
         if rank:
             if umaban:
-                ranks_by_umaban[umaban] = rank
+                ranks_by_umaban.setdefault(umaban, rank)
             if horse_name:
-                ranks_by_horse[horse_name] = rank
+                ranks_by_horse.setdefault(horse_name, rank)
 
     return ranks_by_umaban, ranks_by_horse
 
@@ -244,14 +237,14 @@ def _fetch_single_jra_race(
     if not data:
         return None, url, "馬名データなし"
 
-    # 結果ページから着順を突合（未発走・中止などは空欄のまま）
+    # 結果ページから着順を突合（馬名一致を優先し、未発走・中止などは空欄のまま）
     ranks_by_umaban, ranks_by_horse = _fetch_ranks_by_race_id(race_id)
     for row in data:
         uma_key = str(row["馬番"])
-        if uma_key in ranks_by_umaban:
-            row["着順"] = ranks_by_umaban[uma_key]
-        elif row["馬名"] in ranks_by_horse:
+        if row["馬名"] in ranks_by_horse:
             row["着順"] = ranks_by_horse[row["馬名"]]
+        elif uma_key in ranks_by_umaban:
+            row["着順"] = ranks_by_umaban[uma_key]
 
     df = pd.DataFrame(data).drop_duplicates(subset=["馬名"], keep="first").reset_index(drop=True)
     df = df[[c for c in COLUMN_ORDER if c in df.columns]]
@@ -329,7 +322,7 @@ with col_view:
     expand_all = st.checkbox("全レースを展開表示する", value=True)
 
 if st.button("その場の全レースを取得", type="primary"):
-    fetch_all_jra_races_for_place.clear()  # 確定後の古いキャッシュが残らないようにする
+    fetch_all_jra_races_for_place.clear()
     progress = st.progress(0, text="1Rから順次取得中...")
     with st.spinner("JRA全レースを取得中..."):
         raw_results = fetch_all_jra_races_for_place(
