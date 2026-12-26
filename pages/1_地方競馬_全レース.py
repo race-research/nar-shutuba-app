@@ -42,6 +42,13 @@ def _decode_netkeiba_html(resp: requests.Response) -> str:
     """netkeiba HTMLの文字コードを安全にデコードする。"""
     raw = resp.content
     head = raw[:4096].decode("ascii", errors="ignore").lower()
+    m = re.search(r"charset=[\"']?([a-z0-9_-]+)", head)
+    if m:
+        enc = m.group(1)
+        try:
+            return raw.decode(enc, errors="replace")
+        except LookupError:
+            pass
     if "euc-jp" in head:
         return raw.decode("euc_jp", errors="replace")
     if "utf-8" in head:
@@ -54,11 +61,20 @@ def _decode_netkeiba_html(resp: requests.Response) -> str:
     return raw.decode("euc_jp", errors="replace")
 
 
+def _extract_horse_id(row) -> str:
+    link = row.select_one("a[href*='/horse/']")
+    if not link:
+        return ""
+    href = link.get("href", "")
+    m = re.search(r"/horse/(\d+)", href)
+    return m.group(1) if m else ""
+
+
 def _kana_sort_key(name: str) -> list[tuple[int, str, int]]:
     """
     並び替え用キー：
-    - 長音（ー/ｰ/～/〜）は最上位（一番上）
-    - 「ヴ」は「ウ」と「エ」の間（アイヴウエオ順）
+- 長音（ー/ｰ/～/〜）は最上位（一番上）
+- 「ヴ」は「ウ」と「エ」の間（アイヴウエオ順）
     画面表示の馬名自体は変更しない。
     """
     if not isinstance(name, str):
@@ -97,11 +113,44 @@ def _parse_umaban(text: str) -> int | str:
     return cleaned
 
 
+def _extract_umaban_from_row(row) -> int | str:
+    """行から馬番を抽出する（枠番・着順セルとの混同を避ける）。"""
+    umaban_el = row.select_one(
+        "td[class*='Umaban'] div, td[class*='Umaban'], td.Umaban_Num, td.Num div, td.Num"
+    )
+    if umaban_el:
+        val = _parse_umaban(umaban_el.get_text(strip=True))
+        if val != "":
+            return val
+
+    for td in row.find_all("td"):
+        cls = " ".join(td.get("class") or [])
+        if "Waku" in cls or "Result_Num" in cls:
+            continue
+        txt = td.get_text(strip=True)
+        if txt.isdigit() and 1 <= int(txt) <= 18:
+            if "Num" in cls and "Umaban" not in cls:
+                continue
+            return int(txt)
+    return ""
+
+
+def _get_result_rows(soup: BeautifulSoup):
+    table = soup.select_one("table.RaceTable01, table.race_table_01")
+    rows = table.select("tr.HorseList") if table else soup.select("tr.HorseList")
+    if rows:
+        return rows
+    if table:
+        return [tr for tr in table.select("tr") if tr.select_one("a[href*='/horse/']")]
+    return [tr for tr in soup.select("tr") if tr.select_one("a[href*='/horse/']")]
+
+
 def _fetch_result_records(race_id: str) -> tuple[list[dict], str]:
     """
-    nar result.html から結果行（馬番・馬名・着順・騎手）を取得する。
+    nar result.html から結果行（horse_id・馬番・馬名・着順・騎手）を取得する。
+    <td class="Result_Num"><div class="Rank">1</div></td> を優先参照。
     """
-    url = f"https://nar.netkeiba.com/race/result.html?race_id={race_id}"
+    url = f"https://nar.netkeiba.com/race/result.html?race_id={race_id}&rf=race_submenu"
     records: list[dict] = []
 
     try:
@@ -113,10 +162,9 @@ def _fetch_result_records(race_id: str) -> tuple[list[dict], str]:
         return records, url
 
     soup = BeautifulSoup(html, "html.parser")
-    table = soup.select_one("table.RaceTable01, table.race_table_01")
-    rows = table.select("tr.HorseList") if table else soup.select("tr.HorseList")
+    rows = _get_result_rows(soup)
 
-    seen_keys: set[tuple[str, str]] = set()
+    seen_keys: set[tuple[str, str, str]] = set()
     for row in rows:
         horse_el = row.select_one(
             "td.Horse_Info a, span.HorseName a, a[href*='/horse/']"
@@ -126,35 +174,28 @@ def _fetch_result_records(race_id: str) -> tuple[list[dict], str]:
         horse_name = horse_el.get_text(strip=True)
         if not horse_name:
             continue
+        horse_id = _extract_horse_id(row)
 
-        rank_el = row.select_one("td.Result_Num div, td.Result_Num, td.Rank, div.Rank")
+        # 指定構造: <td class="Result_Num"><div class="Rank">1</div></td>
+        rank_el = row.select_one("td.Result_Num div.Rank")
+        if rank_el is None:
+            rank_el = row.select_one("td.Result_Num div, td.Result_Num, div.Rank")
         rank_text = rank_el.get_text(strip=True) if rank_el else ""
         rank = _normalize_rank(rank_text)
 
-        umaban_el = row.select_one(
-            "td[class*='Umaban'] div, td[class*='Umaban'], td.Umaban_Num, td.Num"
-        )
-        umaban_val = _parse_umaban(umaban_el.get_text(strip=True) if umaban_el else "")
-        if umaban_val == "":
-            for td in row.find_all("td"):
-                cls = " ".join(td.get("class", []))
-                if "Waku" in cls or "Result_Num" in cls:
-                    continue
-                txt = td.get_text(strip=True)
-                if txt.isdigit() and 1 <= int(txt) <= 18:
-                    umaban_val = int(txt)
-                    break
+        umaban_val = _extract_umaban_from_row(row)
 
         jockey_el = row.select_one("td.Jockey a, td.Jockey, a[href*='/jockey/']")
         jockey = jockey_el.get_text(strip=True) if jockey_el else ""
 
-        dedup_key = (str(umaban_val), horse_name)
+        dedup_key = (horse_id, str(umaban_val), horse_name)
         if dedup_key in seen_keys:
             continue
         seen_keys.add(dedup_key)
 
         records.append(
             {
+                "horse_id": horse_id,
                 "馬番": umaban_val,
                 "馬名": horse_name,
                 "着順": rank,
@@ -173,11 +214,8 @@ def _extract_rows_from_table(table) -> list[dict]:
         ):
             continue
 
-        umaban_el = row.select_one(
-            "td[class^='Umaban'], td.Umaban, td.Umaban_Num, td.Num div, td.Num"
-        )
-        umaban_text = umaban_el.get_text(strip=True) if umaban_el else ""
-        umaban_val = _parse_umaban(umaban_text)
+        horse_id = _extract_horse_id(row)
+        umaban_val = _extract_umaban_from_row(row)
 
         horse_el = row.select_one(
             "span.HorseName a, td.HorseInfo a, td.Horse_Info a, a[href*='/horse/'], span.HorseName"
@@ -190,6 +228,7 @@ def _extract_rows_from_table(table) -> list[dict]:
         if horse_name:
             records.append(
                 {
+                    "horse_id": horse_id,
                     "馬番": umaban_val,
                     "馬名": horse_name,
                     "着順": "",
@@ -202,9 +241,7 @@ def _extract_rows_from_table(table) -> list[dict]:
 def _fetch_single_race(year: int, month: int, day: int, place_name: str, race_num: int):
     place_code = PLACE_CODES[place_name]
     race_id = f"{year:04d}{place_code}{month:02d}{day:02d}{race_num:02d}"
-    shutuba_url = (
-        f"https://nar.netkeiba.com/race/shutuba.html?race_id={race_id}&rf=race_list"
-    )
+    shutuba_url = f"https://nar.netkeiba.com/race/shutuba.html?race_id={race_id}"
 
     data: list[dict] = []
     try:
@@ -228,10 +265,8 @@ def _fetch_single_race(year: int, month: int, day: int, place_name: str, race_nu
         if not rows:
             return None, shutuba_url, "出馬表なし"
         for row in rows:
-            umaban_el = row.select_one(
-                "td[class^='Umaban'], td.Umaban, td.Num div, td.Num"
-            )
-            umaban_text = umaban_el.get_text(strip=True) if umaban_el else ""
+            horse_id = _extract_horse_id(row)
+            umaban_val = _extract_umaban_from_row(row)
             horse_el = row.select_one(
                 "span.HorseName a, td.HorseInfo a, td.Horse_Info a, a[href*='/horse/']"
             )
@@ -241,7 +276,8 @@ def _fetch_single_race(year: int, month: int, day: int, place_name: str, race_nu
             if horse_name:
                 data.append(
                     {
-                        "馬番": _parse_umaban(umaban_text),
+                        "horse_id": horse_id,
+                        "馬番": umaban_val,
                         "馬名": horse_name,
                         "着順": "",
                         "騎手": jockey,
@@ -251,22 +287,26 @@ def _fetch_single_race(year: int, month: int, day: int, place_name: str, race_nu
     if not data:
         return None, shutuba_url, "馬名データなし"
 
-    # 結果ページから着順・確定騎手を突合（未発走・中止などは空欄のまま）
+    # result.html から着順・確定騎手を突合（horse_id -> 馬番 -> 馬名）
     result_records, _ = _fetch_result_records(race_id)
-    result_by_umaban: dict[str, dict] = {}
-    result_by_horse: dict[str, dict] = {}
+    by_horse_id: dict[str, dict] = {}
+    by_umaban: dict[str, dict] = {}
+    by_horse_name: dict[str, dict] = {}
     for rec in result_records:
+        if rec["horse_id"]:
+            by_horse_id[rec["horse_id"]] = rec
         if rec["馬番"] != "":
-            result_by_umaban[str(rec["馬番"])] = rec
-        result_by_horse[rec["馬名"]] = rec
+            by_umaban[str(rec["馬番"])] = rec
+        by_horse_name[rec["馬名"]] = rec
 
     for row in data:
-        uma_key = str(row["馬番"]) if row["馬番"] != "" else ""
         matched = None
-        if uma_key and uma_key in result_by_umaban:
-            matched = result_by_umaban[uma_key]
-        elif row["馬名"] in result_by_horse:
-            matched = result_by_horse[row["馬名"]]
+        if row["horse_id"] and row["horse_id"] in by_horse_id:
+            matched = by_horse_id[row["horse_id"]]
+        elif row["馬番"] != "" and str(row["馬番"]) in by_umaban:
+            matched = by_umaban[str(row["馬番"])]
+        elif row["馬名"] in by_horse_name:
+            matched = by_horse_name[row["馬名"]]
 
         if matched:
             row["着順"] = matched["着順"]
@@ -351,6 +391,7 @@ with col_view:
     expand_all = st.checkbox("全レースを展開表示する", value=True)
 
 if st.button("その場の全レースを取得", type="primary"):
+    fetch_all_races_for_place.clear()
     progress = st.progress(0, text="1Rから順次取得中...")
     with st.spinner("全レースを取得中..."):
         raw_results = fetch_all_races_for_place(
@@ -401,6 +442,8 @@ if st.button("その場の全レースを取得", type="primary"):
                 continue
 
             sorted_df = _sort_df(df, sort_mode)
+            race_id = f"{selected_date.year:04d}{PLACE_CODES[place_name]}{selected_date.month:02d}{selected_date.day:02d}{r_num:02d}"
+            result_url = f"https://nar.netkeiba.com/race/result.html?race_id={race_id}&rf=race_submenu"
             with st.expander(f"{r_num}R（{len(sorted_df)}頭）", expanded=expand_all):
                 st.dataframe(sorted_df, use_container_width=True, hide_index=True)
-                st.caption(f"データ元: [netkeiba]({url})")
+                st.caption(f"出馬表: [shutuba]({url}) / 結果: [result]({result_url})")

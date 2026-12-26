@@ -27,33 +27,46 @@ LONG_VOWELS = {"ー", "ｰ", "～", "〜"}
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Referer": "https://race.netkeiba.com/",
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    )
 }
 
 
-def _decode_netkeiba_html(resp: requests.Response) -> str:
-    """netkeiba HTMLの文字コードを安全にデコードする。"""
+def _decode_response(resp: requests.Response) -> str:
+    """netkeibaのHTMLを文字化けしにくい形で文字列化する。"""
+    content_type = (resp.headers.get("Content-Type") or "").lower()
+    if "charset=" in content_type:
+        charset = content_type.split("charset=", 1)[1].split(";", 1)[0].strip()
+        resp.encoding = charset
+        return resp.text
+
     raw = resp.content
     head = raw[:4096].decode("ascii", errors="ignore").lower()
-    if "euc-jp" in head:
-        return raw.decode("euc_jp", errors="replace")
-    if "utf-8" in head:
-        return raw.decode("utf-8", errors="replace")
-    if resp.encoding:
+    m = re.search(r"charset=[\"']?([a-z0-9_-]+)", head)
+    if m:
+        enc = m.group(1)
         try:
-            return raw.decode(resp.encoding, errors="replace")
+            return raw.decode(enc, errors="replace")
         except LookupError:
             pass
-    return raw.decode("euc_jp", errors="replace")
+
+    for enc in ("euc-jp", "utf-8", "cp932"):
+        try:
+            text = raw.decode(enc)
+            if "Result_Num" in text or "HorseList" in text or "出馬表" in text:
+                return text
+        except UnicodeDecodeError:
+            continue
+
+    resp.encoding = resp.apparent_encoding or "utf-8"
+    return resp.text
 
 
 def _kana_sort_key(name: str) -> list[tuple[int, str, int]]:
     """
     並び替え用キー：
-    - 長音（ー/ｰ/～/〜）は最上位（一番上）
-    - 「ヴ」は「ウ」と「エ」の間（アイヴウエオ順）
+- 長音（ー/ｰ/～/〜）は最上位（一番上）
+- 「ヴ」は「ウ」と「エ」の間（アイヴウエオ順）
     画面表示の馬名自体は変更しない。
     """
     if not isinstance(name, str):
@@ -83,98 +96,84 @@ def _normalize_rank(text: str) -> str:
     return ""
 
 
-def _parse_umaban(text: str) -> int | str:
-    cleaned = re.sub(r"\s+", "", text or "")
-    if cleaned.isdigit():
-        val = int(cleaned)
-        if 1 <= val <= 18:
-            return val
-    return cleaned
+def _extract_umaban_text(row) -> str:
+    """行から馬番文字列を抽出する（枠番との混同を避ける）。"""
+    umaban_el = row.select_one(
+        "td.Num, td[class*='Umaban'], td.Umaban, td.Umaban_Num"
+    )
+    if umaban_el:
+        txt = umaban_el.get_text(strip=True)
+        if txt.isdigit():
+            return str(int(txt))
+
+    # 念のため Horse_Info 前の数字セルを探す
+    for td in row.find_all("td"):
+        cls = " ".join(td.get("class") or [])
+        if "Waku" in cls or "Result_Num" in cls:
+            continue
+        txt = td.get_text(strip=True)
+        if txt.isdigit() and 1 <= int(txt) <= 18:
+            # td.Num が枠番か馬番か判別しづらい場合はスキップ
+            if "Num" in cls and "Umaban" not in cls:
+                continue
+            return str(int(txt))
+    return ""
 
 
-def _fetch_result_records(race_id: str) -> tuple[list[dict], str]:
+def _fetch_ranks_by_race_id(race_id: str) -> tuple[dict[str, str], dict[str, str]]:
     """
-    result.html?race_id=...&rf=race_submenu から結果行を取得する。
-    戻り値: (レコード一覧, 取得URL)
+    JRA result.html から着順を取得する。
+    <td class="Result_Num"><div class="Rank">1</div></td> を優先参照。
+    戻り値: (馬番文字列 -> 着順, 馬名 -> 着順)
     """
     url = f"https://race.netkeiba.com/race/result.html?race_id={race_id}&rf=race_submenu"
-    records: list[dict] = []
+    ranks_by_umaban: dict[str, str] = {}
+    ranks_by_horse: dict[str, str] = {}
 
     try:
         resp = requests.get(url, headers=HEADERS, timeout=10)
         if resp.status_code != 200:
-            return records, url
-        html = _decode_netkeiba_html(resp)
+            return ranks_by_umaban, ranks_by_horse
+        html = _decode_response(resp)
     except requests.RequestException:
-        return records, url
+        return ranks_by_umaban, ranks_by_horse
 
     soup = BeautifulSoup(html, "html.parser")
-    table = soup.select_one("table.RaceTable01, table.race_table_01")
-    rows = table.select("tr.HorseList") if table else soup.select("tr.HorseList")
+    rows = soup.select("table.RaceTable01 tr.HorseList, table.race_table_01 tr.HorseList")
+    if not rows:
+        rows = soup.select("tr.HorseList")
 
-    seen_keys: set[tuple[str, str]] = set()
     for row in rows:
-        horse_el = row.select_one(
-            "td.Horse_Info a, span.HorseName a, a[href*='/horse/']"
-        )
+        horse_el = row.select_one("td.Horse_Info a, span.HorseName a, a[href*='/horse/']")
         if not horse_el:
             continue
         horse_name = horse_el.get_text(strip=True)
-        if not horse_name:
-            continue
 
-        rank_el = row.select_one("td.Result_Num div, td.Result_Num, td.Rank, div.Rank")
+        # 指定構造: <td class="Result_Num"><div class="Rank">1</div></td>
+        rank_el = row.select_one("td.Result_Num div.Rank")
+        if rank_el is None:
+            rank_el = row.select_one("td.Result_Num div, td.Result_Num, div.Rank")
         rank_text = rank_el.get_text(strip=True) if rank_el else ""
         rank = _normalize_rank(rank_text)
 
-        # 馬番は Umaban 系または Num 系の先頭数値を優先
-        umaban_el = row.select_one(
-            "td[class*='Umaban'] div, td[class*='Umaban'], td.Umaban_Num, td.Num"
-        )
-        umaban_val = _parse_umaban(umaban_el.get_text(strip=True) if umaban_el else "")
-        if umaban_val == "":
-            for td in row.find_all("td"):
-                cls = " ".join(td.get("class", []))
-                if "Waku" in cls or "Result_Num" in cls:
-                    continue
-                txt = td.get_text(strip=True)
-                if txt.isdigit() and 1 <= int(txt) <= 18:
-                    umaban_val = int(txt)
-                    break
+        umaban = _extract_umaban_text(row)
 
-        jockey_el = row.select_one("td.Jockey a, td.Jockey, a[href*='/jockey/']")
-        jockey = jockey_el.get_text(strip=True) if jockey_el else ""
+        if rank:
+            if umaban:
+                ranks_by_umaban[umaban] = rank
+            if horse_name:
+                ranks_by_horse[horse_name] = rank
 
-        dedup_key = (str(umaban_val), horse_name)
-        if dedup_key in seen_keys:
-            continue
-        seen_keys.add(dedup_key)
-
-        records.append(
-            {
-                "馬番": umaban_val,
-                "馬名": horse_name,
-                "着順": rank,
-                "騎手": jockey,
-            }
-        )
-
-    return records, url
+    return ranks_by_umaban, ranks_by_horse
 
 
 def _extract_rows_from_table(table) -> list[dict]:
     records = []
     for row in table.select("tr.HorseList"):
-        if row.select_one("td.Horse_Info") and not row.select_one(
-            "td.Jockey, a[href*='/jockey/']"
-        ):
+        if row.select_one("td.Horse_Info") and not row.select_one("td.Jockey, a[href*='/jockey/']"):
             continue
 
-        umaban_el = row.select_one(
-            "td[class^='Umaban'], td.Umaban, td.Umaban_Num, td.Num div, td.Num"
-        )
-        umaban_text = umaban_el.get_text(strip=True) if umaban_el else ""
-        umaban_val = _parse_umaban(umaban_text)
+        umaban_text = _extract_umaban_text(row)
 
         horse_el = row.select_one(
             "span.HorseName a, td.HorseInfo a, td.Horse_Info a, a[href*='/horse/'], span.HorseName"
@@ -187,7 +186,7 @@ def _extract_rows_from_table(table) -> list[dict]:
         if horse_name:
             records.append(
                 {
-                    "馬番": umaban_val,
+                    "馬番": int(umaban_text) if umaban_text.isdigit() else umaban_text,
                     "馬名": horse_name,
                     "着順": "",
                     "騎手": jockey,
@@ -205,71 +204,58 @@ def _fetch_single_jra_race(
 ):
     place_code = JRA_PLACE_CODES[place_name]
     race_id = f"{year:04d}{place_code}{kai:02d}{day_num:02d}{race_num:02d}"
-    shutuba_url = (
-        f"https://race.netkeiba.com/race/shutuba.html?race_id={race_id}&rf=race_list"
-    )
+    url = f"https://race.netkeiba.com/race/shutuba.html?race_id={race_id}&rf=race_list"
 
-    # 1. まず result.html から結果（着順・騎手・馬番・馬名）を取得
-    result_records, result_url = _fetch_result_records(race_id)
-    result_by_umaban: dict[str, dict] = {}
-    result_by_horse: dict[str, dict] = {}
-    for rec in result_records:
-        if rec["馬番"] != "":
-            result_by_umaban[str(rec["馬番"])] = rec
-        result_by_horse[rec["馬名"]] = rec
+    response = requests.get(url, headers=HEADERS, timeout=10)
+    if response.status_code != 200:
+        return None, url, f"HTTP {response.status_code}"
 
-    # 2. 出馬表（馬番・馬名・騎手ベース）を取得
-    data: list[dict] = []
-    source_url = result_url if result_records else shutuba_url
-    try:
-        response = requests.get(shutuba_url, headers=HEADERS, timeout=10)
-        if response.status_code == 200:
-            html = _decode_netkeiba_html(response)
-            soup = BeautifulSoup(html, "html.parser")
-            tables = soup.select("table.Shutuba_Table, table")
-            for tbl in tables:
-                if tbl.select_one("tr.HorseList") and tbl.select_one(
-                    "a[href*='/jockey/']"
-                ):
-                    data = _extract_rows_from_table(tbl)
-                    if data:
-                        break
-    except requests.RequestException:
-        data = []
+    html = _decode_response(response)
+    soup = BeautifulSoup(html, "html.parser")
 
-    # 3. 出馬表が取れない場合は result.html のレコードをそのまま採用
+    tables = soup.select("table.Shutuba_Table, table")
+    data = []
+    for tbl in tables:
+        if tbl.select_one("tr.HorseList") and tbl.select_one("a[href*='/jockey/']"):
+            data = _extract_rows_from_table(tbl)
+            if data:
+                break
+
     if not data:
-        if not result_records:
-            return None, shutuba_url, "出馬表・結果ともに取得不可"
-        df = (
-            pd.DataFrame(result_records)
-            .drop_duplicates(subset=["馬名"], keep="first")
-            .reset_index(drop=True)
-        )
-        df = df[[c for c in COLUMN_ORDER if c in df.columns]]
-        return df, result_url, None
+        rows = soup.select("tr.HorseList")
+        if not rows:
+            return None, url, "出馬表なし"
+        for row in rows:
+            umaban_text = _extract_umaban_text(row)
+            horse_el = row.select_one("span.HorseName a, td.HorseInfo a, td.Horse_Info a, a[href*='/horse/']")
+            horse_name = horse_el.get_text(strip=True) if horse_el else ""
+            jockey_el = row.select_one("td.Jockey a, td.Jockey, a[href*='/jockey/']")
+            jockey = jockey_el.get_text(strip=True) if jockey_el else ""
+            if horse_name:
+                data.append(
+                    {
+                        "馬番": int(umaban_text) if umaban_text.isdigit() else umaban_text,
+                        "馬名": horse_name,
+                        "着順": "",
+                        "騎手": jockey,
+                    }
+                )
 
-    # 4. 馬番・馬名は出馬表を維持しつつ、着順・騎手は result.html を優先突合
+    if not data:
+        return None, url, "馬名データなし"
+
+    # 結果ページから着順を突合（未発走・中止などは空欄のまま）
+    ranks_by_umaban, ranks_by_horse = _fetch_ranks_by_race_id(race_id)
     for row in data:
-        uma_key = str(row["馬番"]) if row["馬番"] != "" else ""
-        matched = None
-        if uma_key and uma_key in result_by_umaban:
-            matched = result_by_umaban[uma_key]
-        elif row["馬名"] in result_by_horse:
-            matched = result_by_horse[row["馬名"]]
+        uma_key = str(row["馬番"])
+        if uma_key in ranks_by_umaban:
+            row["着順"] = ranks_by_umaban[uma_key]
+        elif row["馬名"] in ranks_by_horse:
+            row["着順"] = ranks_by_horse[row["馬名"]]
 
-        if matched:
-            row["着順"] = matched["着順"]
-            if matched["騎手"]:
-                row["騎手"] = matched["騎手"]
-
-    df = (
-        pd.DataFrame(data)
-        .drop_duplicates(subset=["馬名"], keep="first")
-        .reset_index(drop=True)
-    )
+    df = pd.DataFrame(data).drop_duplicates(subset=["馬名"], keep="first").reset_index(drop=True)
     df = df[[c for c in COLUMN_ORDER if c in df.columns]]
-    return df, source_url, None
+    return df, url, None
 
 
 @st.cache_data(ttl=600)
@@ -310,9 +296,7 @@ def _sort_df(df: pd.DataFrame, sort_mode: str) -> pd.DataFrame:
         )
         sorted_df = df.iloc[order].reset_index(drop=True)
     else:
-        sorted_df = df.sort_values(
-            by="馬番", ascending=True, kind="mergesort"
-        ).reset_index(drop=True)
+        sorted_df = df.sort_values(by="馬番", ascending=True, kind="mergesort").reset_index(drop=True)
 
     return sorted_df[[c for c in COLUMN_ORDER if c in sorted_df.columns]]
 
@@ -345,6 +329,7 @@ with col_view:
     expand_all = st.checkbox("全レースを展開表示する", value=True)
 
 if st.button("その場の全レースを取得", type="primary"):
+    fetch_all_jra_races_for_place.clear()  # 確定後の古いキャッシュが残らないようにする
     progress = st.progress(0, text="1Rから順次取得中...")
     with st.spinner("JRA全レースを取得中..."):
         raw_results = fetch_all_jra_races_for_place(
